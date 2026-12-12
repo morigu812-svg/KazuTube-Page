@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: kazutube-page
+    runtime: static
+    branch: main
+    buildCommand: node scripts/check-build.cjs
+    staticPublishPath: ./public
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /index.html
+        name: Cache-Control
+        value: "no-cache"
+      - path: /version.txt
+        name: Cache-Control
+        value: "no-cache"

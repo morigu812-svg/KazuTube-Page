@@ -2498,7 +2498,7 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
   },
   data() {
     return {
-      videos: [],
+      kind: "all", videos: [],
       loading: false,
       error: null,
       lastQuery: "",
@@ -2509,10 +2509,16 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
       searchSequence: 0,
     };
   },
+  computed: {
+    shownRows(){
+      if(this.kind==="all")return this.videos.filter(row=>!row.shortExtra);
+      return this.videos.filter(row=>row.type==="video" && row.shortClip===(this.kind==="short"));
+    }
+  },
   watch: {
     query: {
       immediate: true,
-      handler(newQuery) {
+      handler(newQuery) { this.kind="all";
         document.title = newQuery ? `${newQuery} - 検索` : "検索結果";
         if (newQuery) {
           this.lastQuery = newQuery;
@@ -2548,7 +2554,13 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
         const data = await searchSiaTube({ query: token ? "" : q, token });
         if (sequence !== this.searchSequence) return;
 
-        const incoming = normalizeSearchItems(data?.items);
+        const clips=rankShorts(data), ids=new Set(clips.map(c=>c.id));
+        const incoming=normalizeSearchItems(data?.items).map(row=>({...row,shortClip:ids.has(row.id)}));
+        const present=new Set(incoming.filter(row=>row.type==="video").map(row=>row.id));
+        for(const clip of clips)if(!present.has(clip.id)){
+          const [row]=normalizeSearchItems([{type:"video",videoId:clip.id,title:clip.title,channelName:clip.channel}]);
+          if(row)incoming.push({...row,shortClip:true,shortExtra:true});
+        }
         if (append) {
           const seen = new Set(
             this.videos.map((item) => `${item.type}:${item.id}:${item.playlistId || ""}`)
@@ -2603,10 +2615,13 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
 }))(Mh,fp,yg);var SC=Tp(pC,[["render",function(){
  const h=X, vm=this, busy=vm.loading||vm.retrying;
  return h("div",null,[
- busy?h("div",{class:"loading"},vm.retrying?"再読み込み中…":"読み込み中…"):null,
+h("div",{role:"group","aria-label":"動画の種類",style:"display:flex;gap:8px;padding:12px 8px"},["すべて","ロング","ショート"].map((label,i)=>{
+ const kind=["all","long","short"][i],active=vm.kind===kind;
+ return h("button",{key:kind,type:"button","aria-pressed":active,onClick:()=>vm.kind=kind,style:"cursor:pointer;border:0;border-radius:10px;padding:8px 16px;font:inherit;font-weight:600;color:"+(active?"var(--bg-primary,#fff)":"var(--text-primary,#111)")+";background:"+(active?"var(--text-primary,#111)":"rgba(128,128,128,.16)")},label)
+})), busy?h("div",{class:"loading"},vm.retrying?"再読み込み中…":"読み込み中…"):null,
  vm.error?h("div",{class:"error"},[vm.error,h("button",{class:"retry-btn",disabled:vm.retrying,onClick:vm.retry},"再試行")]):null,
- !vm.loading&&!vm.error?(vm.videos.length?h(Mh,{videos:vm.videos,title:"検索結果: "+vm.query}):h("div",{class:"no-results"},"検索結果が見つかりませんでした。")):null,
- !vm.loading&&!vm.error&&vm.videos.length?h("div",{class:"load-more-row"},[h("div",null,[
+ !vm.loading&&!vm.error?(vm.shownRows.length?h(Mh,{videos:vm.shownRows,title:"検索結果: "+vm.query}):h("div",{class:"no-results"},"検索結果が見つかりませんでした。")):null,
+ !vm.loading&&!vm.error&&(vm.continuationToken||vm.loadMoreError)?h("div",{class:"load-more-row"},[h("div",null,[
  vm.continuationToken?h("button",{type:"button",class:"retry-btn",disabled:vm.loadingMore,onClick:vm.loadMore},vm.loadingMore?"さらに読み込み中…":"検索結果をさらに表示"):null,
  vm.loadMoreError?h("p",{class:"error"},vm.loadMoreError):null])]):null]);
 }],["__scopeId","data-v-0bf26a5f"]]),CC={class:`post-author`},wC=[`src`],TC={key:1,class:`author-avatar author-placeholder`,"aria-hidden":`true`},EC={key:1,class:`author-name`},DC={key:2,class:`post-date`},OC=[`href`],kC=[`src`,`alt`],AC={key:4,class:`poll`,"aria-label":`投稿の投票項目`},jC={key:0,class:`poll-votes`},MC={class:`post-footer`},NC={class:`post-stats`},PC={key:0},FC={key:1},IC=[`href`],LC={class:`thumbnail-frame`},RC=[`src`,`alt`],zC={key:1,class:`thumbnail-placeholder`,"aria-hidden":`true`},BC={key:3,class:`duration`},VC={key:4,class:`playlist-count`},HC={class:`card-body`},UC={class:`title-row`},WC={key:0,class:`author-line`},GC=[`src`],KC={key:2},qC={key:1,class:`primary-meta`},JC={key:2,class:`description`},YC={key:3,class:`badge-list`},XC={key:4,class:`metadata-list`},ZC=Tp({__name:`ChannelContentCard`,props:{item:{type:Object,required:!0},playbackPlaylistId:{type:String,default:``},layout:{type:String,default:`shelf`}},setup(e){let t=e,n=V(!1),r=V(!1),i=$(()=>t.item.type===`post`),a=$(()=>t.item.type===`playlist`),o=$(()=>t.item.type===`short`),s=$(()=>kazuVideoWebpSource(t.item)),c=$(()=>t.item.icon||t.item.iconUrl||``),l=$(()=>(t.item.author||`C`).trim().slice(0,1).toUpperCase()),d=$(()=>{if(a.value&&t.item.playlistId)return`/playlist?list=${encodeURIComponent(t.item.playlistId)}`;if(t.item.videoId){let e=`/watch?v=${encodeURIComponent(t.item.videoId)}`;return t.playbackPlaylistId?`${e}&list=${encodeURIComponent(t.playbackPlaylistId)}`:e}return``}),f=$(()=>d.value?hl:t.item.url?`a`:`div`),p=$(()=>d.value?{to:d.value}:t.item.url?{href:t.item.url,target:`_blank`,rel:`noopener noreferrer`}:{}),m=$(()=>a.value?`再生リスト`:o.value?`ショート`:`動画`),h=$(()=>t.item.isLive||t.item.streamStatus===`live`?`ライブ配信中`:t.item.isUpcoming||t.item.streamStatus===`upcoming`?`配信予定`:t.item.streamStatus===`ended`?`配信済み`:``),g=$(()=>t.item.isLive||t.item.streamStatus===`live`?`is-live`:t.item.isUpcoming||t.item.streamStatus===`upcoming`?`is-upcoming`:`is-ended`),_=$(()=>[t.item.viewCount,t.item.videoCount,t.item.published].filter(Boolean).filter((e,t,n)=>n.indexOf(e)===t)),v=$(()=>{let e=String(t.item.duration||``).trim();return(t.item.badges||[]).map(e=>String(e||``).trim()).filter(Boolean).filter(t=>t!==e).filter(e=>!/^\d{1,3}(?::\d{2}){1,2}$/.test(e)).filter(e=>!/^(?:video|動画|lockup_content_type_video)$/i.test(e)).filter((e,t,n)=>n.indexOf(e)===t)}),y=$(()=>{let e=new Set([..._.value,...v.value,t.item.author,t.item.duration].filter(Boolean));return(t.item.metadataRows||[]).flat().filter(Boolean).filter((e,t,n)=>n.indexOf(e)===t).filter(t=>!e.has(t))}),b=$(()=>t.item.attachment?.images||[]),x=$(()=>t.item.attachment?.choices||[]),S=$(()=>w(t.item.text)),C=$(()=>S.value.length>180||S.value.split(`

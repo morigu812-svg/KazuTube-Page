@@ -816,6 +816,12 @@ async function dp(path, options = {}, videoId = "") {
   return Md(payload, { mode, videoId });
 }
 
+const kazuRecentQueries=new Map();
+const kazuSearchConnection=document.createElement("link");
+kazuSearchConnection.rel="preconnect";
+kazuSearchConnection.crossOrigin="anonymous";
+kazuSearchConnection.href="https://bskmgytpfhmjhrclcohf.supabase.co";
+document.head.appendChild(kazuSearchConnection);
 // Shared by the standard and Music search screens. Keep raw and continuation requests on their original API.
 async function kazuCatalogSearch(q,options,fallback){
  const controller=new AbortController();
@@ -2545,9 +2551,10 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
       loadingMore: false,
       continuationToken: null,
       loadMoreError: null,
-      searchSequence: 0,
+      searchSequence: 0, searchRequest:null,
     };
   },
+  beforeUnmount(){this.searchSequence++;this.searchRequest?.abort()},
   computed: {
     shownRows(){
       if(this.kind==="all")return this.videos.filter(row=>!row.shortExtra);
@@ -2563,7 +2570,7 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
           this.lastQuery = newQuery;
           this.fetchSearchResults(newQuery);
         } else {
-          this.searchSequence += 1;
+          this.searchSequence += 1; this.searchRequest?.abort();this.searchRequest=null;
           this.videos = [];
           this.continuationToken = null;
           this.loading = false;
@@ -2577,6 +2584,11 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
   },
   methods: {
     async fetchSearchResults(q, { append = false, token = null } = {}) {
+      if(append && (this.loading || this.loadingMore))return;
+      this.searchRequest?.abort();
+      const controller=new AbortController();
+      this.searchRequest=controller;
+      if(!append)this.loadingMore=false;
       const sequence = append ? this.searchSequence : ++this.searchSequence;
       // 通常の検索呼び出しか再試行かでフラグ設定
       if (append) this.loadingMore = true;
@@ -2590,7 +2602,10 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
       }
 
       try {
-        const data = await searchSiaTube({ query: token ? "" : q, token, catalog:true });
+        const key=q.trim();
+        const hit=!append&&!this.retrying&&kazuRecentQueries.get(key);
+        const cached=hit&&hit.until>Date.now();
+        const data=cached?JSON.parse(hit.json):await searchSiaTube({ query: token ? "" : q, token, catalog:true },{signal:controller.signal});
         if (sequence !== this.searchSequence) return;
 
         const clips=rankShorts(data), ids=new Set(clips.map(c=>c.id));
@@ -2616,7 +2631,12 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
           this.videos = incoming;
         }
         this.continuationToken = data?.continuationToken || null;
+        if(!append&&!cached&&data?.source&&incoming.length&&!this.continuationToken){
+          if(kazuRecentQueries.size>=12)kazuRecentQueries.delete(kazuRecentQueries.keys().next().value);
+          kazuRecentQueries.set(key,{until:Date.now()+60000,json:JSON.stringify(data)});
+        }
       } catch (e) {
+        if(controller.signal.aborted)return;
         console.warn("fetchSearchResults error:", e);
         if (sequence === this.searchSequence) {
           if (append) {
@@ -2632,6 +2652,7 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
         }
       } finally {
         if (sequence === this.searchSequence) {
+          this.searchRequest=null;
           this.loading = false;
           this.loadingMore = false;
           this.retrying = false;

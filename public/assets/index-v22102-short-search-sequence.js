@@ -820,22 +820,218 @@ const kazuRecentQueries=new Map();
 const kazuSearchConnection=document.createElement("link");
 kazuSearchConnection.rel="preconnect";
 kazuSearchConnection.crossOrigin="anonymous";
-kazuSearchConnection.href="https://bskmgytpfhmjhrclcohf.supabase.co";
+kazuSearchConnection.href="https://script.google.com";
 document.head.appendChild(kazuSearchConnection);
 // Shared by the standard and Music search screens. Keep raw and continuation requests on their original API.
-async function kazuCatalogSearch(q,options,fallback){
+async function kazuGasLookup(q,signal){
+// LINK BASE browser-youtube.js blob 1b6c237de901446c2b255b495ca020478464ec45
+// Keep remote scripts out of the admin document. Public lists are read as JSON, never as executable markup.
+const site='https://www.youtube.com';
+const videoId=id=>typeof id==='string'&&/^[\w-]{11}$/.test(id);
+const playlistId=id=>typeof id==='string'&&/^[\w-]{2,128}$/.test(id);
+function seconds(value){
+  const m=/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/i.exec(value||'');
+  const n=m&&(+m[1]||0)*3600+(+m[2]||0)*60+(+m[3]||0);
+  return Number.isSafeInteger(n)&&n>0?n:0;
+}
+
+function youtubeRoute(url){
+  const {hostname:host,pathname:path,searchParams:params}=url;
+  if(url.protocol!=='https:'||url.port||url.username||url.password||
+    !/^(?:(?:www\.|m\.|music\.)?youtube\.com|(?:www\.)?youtu\.be|(?:www\.)?youtube-nocookie\.com)$/.test(host))return null;
+  const short=host.endsWith('youtu.be');
+  const id=path==='/embed/videoseries'?null:short?path.slice(1).replace(/\/$/,''):path==='/watch'?params.get('v'):
+    path.match(/^\/(?:embed|shorts|live|v)\/([\w-]+)\/?$/)?.[1];
+  const list=params.get('list');
+  const standalone=['/playlist','/embed/videoseries','/watch'].includes(path)&&!videoId(id);
+  if(videoId(id)||(standalone&&playlistId(list))){
+    const frame=new URL('/embed/'+(videoId(id)?id:'videoseries'),site);
+    frame.searchParams.set('playsinline','1');
+    if(playlistId(list))frame.searchParams.set('list',list);
+    const start=seconds(params.get('start')||params.get('t')||new URLSearchParams(url.hash.slice(1)).get('t'));
+    if(start)frame.searchParams.set('start',String(start));
+    const end=seconds(params.get('end'));
+    if(end>start)frame.searchParams.set('end',String(end));
+    return {frame:frame.href,id:videoId(id)?id:null,...(path.startsWith('/shorts/')&&{short:true})};
+  }
+  // Never pass account pages, share tokens, or arbitrary URL parameters to GAS.
+  if(!/^(?:www\.|m\.)?youtube\.com$/.test(host))return {};
+  if(path==='/shorts'||path==='/shorts/')return {catalog:site+'/shorts/',feed:true};
+  if(path==='/')return {catalog:site+'/'};
+  if(path==='/results'&&params.get('search_query')?.trim()){
+    const search=new URL('/results',site);
+    search.searchParams.set('search_query',params.get('search_query'));
+    if(params.get('sp'))search.searchParams.set('sp',params.get('sp'));
+    return {catalog:search.href};
+  }
+  if(/^\/(?:@[^/]+|(?:channel|user|c)\/[\w-]+)(?:\/(?:videos|shorts|streams|playlists|featured))?\/?$/.test(path)){
+    return {catalog:site+path};
+  }
+  return {};
+}
+
+function initialData(html){
+  const re=/(?:\bytInitialData|window\[["']ytInitialData["']\])\s*=\s*(?=\{)/g;
+  for(const match of html.matchAll(re)){
+    const start=match.index+match[0].length;
+    let depth=0,quoted=false;
+    for(let i=start;i<html.length;i++){
+      const ch=html[i];
+      if(quoted&&ch==='\\'){i++;continue;}
+      if(ch==='"')quoted=!quoted;
+      if(quoted)continue;
+      if(ch==='{')depth++;
+      if(ch==='}'&&!--depth){
+        try{return JSON.parse(html.slice(start,i+1));}catch{return null;}
+      }
+    }
+    return null;
+  }
+}
+function label(value){
+  const str=value?.simpleText||value?.content||(Array.isArray(value?.runs)&&value.runs.map(x=>x?.text).join(''));
+  return typeof str==='string'?str.slice(0,350):'';
+}
+function channelVideos(endpoint){
+  const browse=endpoint?.browseEndpoint;
+  const id=browse?.browseId;
+  if(/^UC[\w-]{22}$/.test(id))return site+'/channel/'+id+'/videos';
+  const path=browse?.canonicalBaseUrl||endpoint?.commandMetadata?.webCommandMetadata?.url;
+  if(typeof path==='string'&&/^\/@[^/?#\\]+\/?$/.test(path))return site+path.replace(/\/$/,'')+'/videos';
+}
+function youtubeItems(html){
+  const data=initialData(html),items=new Map();
+  const owner=data?.metadata?.channelMetadataRenderer||data?.response?.metadata?.channelMetadataRenderer;
+  const ownerUrl=channelVideos({browseEndpoint:{browseId:owner?.externalId}});
+  // The Shorts landing page supplies a single reel outside the usual grid.
+  const reel=data?.replacementEndpoint?.reelWatchEndpoint?.videoId||data?.reelWatchEndpoint?.videoId||data?.currentVideoEndpoint?.reelWatchEndpoint?.videoId;
+  if(videoId(reel)){
+    let title='',author='',channelUrl;
+    function readOverlay(node,depth){
+      if(!node||typeof node!=='object'||depth>35)return;
+      const name=node.reelChannelBarViewModel?.channelName;
+      title||=label(node.videoTitleHeaderViewModel?.videoTitle);
+      author||=label(name);
+      channelUrl||=channelVideos(name?.commandRuns?.[0]?.onTap?.innertubeCommand)||channelVideos(node.videoDescriptionHeaderRenderer?.channelNavigationEndpoint);
+      for(const child of Object.values(node))readOverlay(child,depth+1);
+    }
+    readOverlay(data.overlay,0);readOverlay(data.engagementPanels,0);
+    const href=site+'/shorts/'+reel;
+    items.set(href,{id:reel,href,title:title||'ショート',author,channelUrl,short:true});
+  }
+  function collect(node,depth){
+    if(!node||typeof node!=='object'||depth>60||items.size>=100)return;
+    if(node.adSlotRenderer||node.promotedVideoRenderer)return;
+    const video=node.videoRenderer||node.gridVideoRenderer||node.compactVideoRenderer||node.videoWithContextRenderer||node.playlistVideoRenderer||node.playlistPanelVideoRenderer||node.reelItemRenderer;
+    const model=node.shortsLockupViewModel||node.lockupViewModel;
+    const meta=model?.metadata?.lockupMetadataViewModel;
+    const id=video?.videoId||video?.navigationEndpoint?.watchEndpoint?.videoId||video?.navigationEndpoint?.reelWatchEndpoint?.videoId||
+      model?.rendererContext?.commandContext?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId||
+      model?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId||model?.onTap?.innertubeCommand?.watchEndpoint?.videoId||
+      model?.rendererContext?.commandContext?.onTap?.innertubeCommand?.watchEndpoint?.videoId||model?.contentId;
+    const title=label(video?.title)||label(video?.headline)||label(meta?.title)||label(model?.overlayMetadata?.primaryText)||
+      (node.shortsLockupViewModel&&String(model.accessibilityText||'ショート').replace(/, [^,]*回視聴.*$/,'').slice(0,350));
+    if(videoId(id)&&title){
+      const parts=meta?.metadata?.contentMetadataViewModel?.metadataRows||[];
+      const bylines=[video?.ownerText,video?.shortBylineText,video?.longBylineText];
+      const texts=parts.flatMap(row=>row.metadataParts?.map(part=>part.text)||[]);
+      const endpoint=[...bylines,...texts].flatMap(text=>[
+        ...(text?.runs||[]).map(run=>run.navigationEndpoint),
+        ...(text?.commandRuns||[]).map(run=>run.onTap?.innertubeCommand)
+      ]).find(channelVideos);
+      const channelUrl=channelVideos(endpoint)||channelVideos(video?.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.navigationEndpoint)||ownerUrl;
+      const author=bylines.map(label).find(Boolean)||(ownerUrl&&owner?.title)||label(texts[0])||'';
+      const short=!!(node.shortsLockupViewModel||node.reelItemRenderer||video?.navigationEndpoint?.reelWatchEndpoint||
+        model?.rendererContext?.commandContext?.onTap?.innertubeCommand?.reelWatchEndpoint);
+      const href=site+(short?'/shorts/':'/watch?v=')+id;
+      const duration=label(video?.lengthText);
+      const metaText=[label(video?.shortViewCountText)||label(video?.viewCountText),label(video?.publishedTimeText)].filter(Boolean).join(' • ')||texts.map(label).filter(t=>t&&t!==author).join(' • ');
+      const shortCount=short&&label(model?.overlayMetadata?.secondaryText);
+      if(!items.has(href))items.set(href,{href,id,title,author,...(shortCount&&{shortCount}),...(short&&{short}),...(channelUrl&&{channelUrl}),...(duration&&{duration}),...(metaText&&{meta:metaText})});
+      return;
+    }
+    const channel=node.channelRenderer,playlist=node.playlistRenderer||node.gridPlaylistRenderer;
+    const list=playlist?.playlistId||model?.contentId;
+    if(channel&&/^UC[\w-]{22}$/.test(channel.channelId)&&label(channel.title)){
+      const href=site+'/channel/'+channel.channelId+'/videos';
+      items.set(href,{href,title:label(channel.title),author:'チャンネル',channelCard:true});
+    }else if((playlist||model?.contentType==='LOCKUP_CONTENT_TYPE_PLAYLIST')&&playlistId(list)&&(title||label(playlist?.title))){
+      const href=site+'/playlist?list='+list;
+      items.set(href,{href,title:title||label(playlist.title),author:'再生リスト'});
+    }else for(const value of Object.values(node))collect(value,depth+1);
+  }
+  collect(data?.contents||data?.response?.contents,0);
+  if(!Array.from(items.values()).some(x=>x.id)){
+    collect(data?.onResponseReceivedCommands,0);
+    collect(data?.onResponseReceivedActions,0);
+    collect(data?.onResponseReceivedEndpoints,0);
+  }
+  // Older HTML and server-rendered lists may have links instead of renderers.
+  if(!Array.from(items.values()).some(x=>x.id)&&/(?:\/watch\?|\/shorts\/|\/live\/)/.test(html)){
+    const template=document.createElement('template');
+    template.innerHTML=html;
+    for(const a of template.content.querySelectorAll('a[href*="/watch?"],a[href*="/shorts/"],a[href*="/live/"]')){
+      if(items.size>=100)break;
+      let url;
+      try{url=new URL(a.getAttribute('href'),site);}catch{continue;}
+      const id=youtubeRoute(url)?.id;
+      const title=(a.getAttribute('title')||a.getAttribute('aria-label')||a.textContent).trim().slice(0,350);
+      if(!id||!title||a.closest('[hidden],[aria-hidden=true]'))continue;
+      const short=url.pathname.startsWith('/shorts/');
+      const href=site+(short?'/shorts/':'/watch?v=')+id;
+      if(!items.has(href))items.set(href,{href,id,title,author:'YouTube',...(short&&{short})});
+    }
+  }
+  return Array.from(items.values());
+}
+
+function youtubeWebItems(results){
+  const items=new Map();
+  for(const {href,title} of results){
+    let id;
+    try{id=youtubeRoute(new URL(href))?.id;}catch{continue;}
+    if(!id||items.has(id)||!title?.trim())continue;
+    items.set(id,{href:site+'/watch?v='+id,id,title:title.replace(/ - YouTube$/i,''),author:'YouTube'});
+  }
+  return Array.from(items.values());
+}
+
+
+ const read=async kind=>{
+  const url=new URL('https://script.google.com/macros/s/AKfycbzWVz8jmxTyLiV61lEGmreV9dEBWoZlE3f8e3asee9knEYNRVemEClfC28rRBNiVEN6BA/exec');
+  url.searchParams.set('kazuSearch',kind);
+  url.searchParams.set('q',q);
+  const res=await fetch(url,{signal,credentials:'omit'});
+  if(!res.ok)throw Error('GAS '+res.status);
+  const data=await res.json();
+  if(typeof data.html!=='string'||data.source!==kind)throw Error('検索ページを取得できませんでした');
+  return data.html;
+ };
+ let items=[],source='youtube';
+ try{items=youtubeItems(await read(source))}catch(err){if(signal.aborted)throw err}
+ if(!items.some(row=>row.id||row.channelCard)){
+  try{
+   const document=window.document.createElement('template');
+   document.innerHTML=await read('yahoo');
+   const linksRoot=document.content;
+   const links=[...linksRoot.querySelectorAll('.Algo a.sw-Card__space[href],#web ol>li>a[href],.sw-Card__title a[href],.sw-Card__titleInner[href],#contents h3 a[href],#contents a[href]:has(h3)')].filter(a=>!a.closest('[hidden],[aria-hidden=true],[data-ad],.Ad,.Sponsored,[data-sponsored]'));
+   const web=youtubeWebItems(links.map(a=>({href:a.getAttribute('href'),title:(a.querySelector('h3')||a).textContent.trim().slice(0,350)})));
+   if(web.length){source='yahoo';items=web}
+
+  }catch(err){if(!items.length||signal.aborted)throw err}
+ }
+ return {items,source};
+}
+async function kazuCatalogSearch(q,options){
  const controller=new AbortController();
  const cancel=()=>controller.abort();
  const signal=options.signal;
  if(signal?.aborted)throw signal.reason;
  signal?.addEventListener('abort',cancel,{once:true});
- const timer=setTimeout(cancel,15500);
+ const timer=setTimeout(cancel,25000);
  try{
-  const url=new URL('https://bskmgytpfhmjhrclcohf.supabase.co/functions/v1/kazutube-search');
-  url.searchParams.set('q',q);
-  const res=await fetch(url,{signal:controller.signal,credentials:'omit'});
-  if(res.ok){
-   const data=await res.json();
+  const data=await kazuGasLookup(q,controller.signal);
+  {
    const items=data.items.map(row=>{
     const channelId=row.channelUrl?.match(/\/channel\/(UC[\w-]{22})/)?.[1]||'';
     if(row.channelCard)return {type:'channel',channelName:row.title,channelId:new URL(row.href).pathname.split('/')[2]};
@@ -852,16 +1048,13 @@ async function kazuCatalogSearch(q,options,fallback){
    });
    if(items.length)return {items,continuationToken:null,source:data.source};
   }
- }catch(error){
-  if(signal?.aborted)throw error;
+  return {items:[],continuationToken:null,source:data.source};
  }finally{
   clearTimeout(timer);
   signal?.removeEventListener('abort',cancel);
  }
- return fallback();
 }
-
-function fp(e,t={}){let n=typeof e==`string`?{q:e}:e||{},r=typeof e==`object`&&e?{...Xf(e),...Xf(t)}:Xf(t),i=n.q??n.query,a=typeof i==`string`?i.trim():``,o=typeof n.token==`string`?n.token.trim():``;if(!a&&!o)throw Kf(`q or token is required`);if(n.catalog&&a&&!o&&!n.raw)return kazuCatalogSearch(a,r,()=>fp({...n,catalog:false},t));return dp(`/api/search`,{...r,query:{q:a||void 0,token:o||void 0,raw:Yf(n.raw)}})}function pp(e,t={}){let n=qf(e,`keyword`);return up(`/api/suggest/`,{...Xf(t),query:{keyword:n}})}function mp(e,t={}){let n=t.depth;if(n!==void 0&&(!Number.isInteger(Number(n))||Number(n)<0))throw Kf(`depth must be a non-negative integer`);let r=qf(e,`id`),i=r,a=t.token,o=n;return n!==void 0&&(i=t.token?`${r}====token==i==${t.token}==p==depth==i==${n}`:`${r}====depth==i==${n}`,a=void 0,o=void 0),dp(`/api/video/${Jf(i,`id`)}`,{...Xf(t),query:{token:a,depth:o,raw:Yf(t.raw)}},r)}function hp(e,t={}){let n=qf(e,`videoId`);if(t.sort!==void 0&&t.sort!==`top`&&t.sort!==`new`)throw Kf(`sort must be 'top' or 'new'`);return up(`/api/comments`,{...Xf(t),query:{videoId:n,sort:t.sort,continuation:t.continuation,raw:Yf(t.raw)}})}function gp(e,t,n={}){return up(`/api/comment/replies`,{...Xf(n),query:{videoId:qf(e,`videoId`),continuation:qf(t,`continuation`),raw:Yf(n.raw)}})}function _p(e,t={}){return dp(`/api/channel/${Jf(e,`id`)}`,{...Xf(t),query:{raw:Yf(t.raw)}})}function vp(e,t={}){return dp(`/api/playlist/${Jf(e,`id`)}`,{...Xf(t),query:{token:t.token,v:t.v,raw:Yf(t.raw)}})}function yp(e,t){return t?t.aborted?Promise.reject(ep(t)):new Promise((n,r)=>{let i=()=>{t.removeEventListener(`abort`,i),r(ep(t))};t.addEventListener(`abort`,i,{once:!0}),e.then(e=>{t.removeEventListener(`abort`,i),n(e)},e=>{t.removeEventListener(`abort`,i),r(e)})}):e}function bp(e,t={}){let n=qf(e,`videoId`);if(!/^[A-Za-z0-9_-]{11}$/.test(n))throw Kf(`videoId must be an 11-character YouTube video ID`);if(t.signal?.aborted)return Promise.reject(ep(t.signal));let r=t.origin===void 0?``:qf(t.origin,`origin`),i=`${n}\u0000${r}`,a=Date.now();Wf(a);let o=Bf.get(i);if(!t.forceRefresh&&o&&a-o.createdAt<3e5)return yp(Promise.resolve(o.data),t.signal);o&&Bf.delete(i);let s=Vf.get(i);if(!s){let e=new AbortController;s=up(`/api/stream/${Jf(n,`videoId`)}`,{...Xf({...t,signal:e.signal}),query:{origin:r||void 0}}).then(e=>(Bf.set(i,{createdAt:Date.now(),data:e}),e)).finally(()=>{Vf.get(i)===s&&Vf.delete(i)}),s.cancel=()=>e.abort(),Vf.set(i,s)}return yp(s,t.signal)}function xp(e,t={}){let n=qf(e,`videoId`);if(!/^[A-Za-z0-9_-]{11}$/.test(n))throw Kf(`videoId must be an 11-character YouTube video ID`);return up(`/api/stream/youtubeeducation/${Jf(n,`videoId`)}`,{...Xf(t),query:{origin:`siatube`},cache:`no-store`})}function Sp(e={}){return up(`/api/stream/status`,{...Xf(e),cache:`no-store`})}async function Cp(e,t){if(!e)return[];try{let n=await pp(e,{signal:t});return Array.isArray(n)?n.filter(e=>typeof e==`string`):[]}catch(e){return e.name!==`AbortError`&&console.error(`fetchSearchSuggestions error`,e),[]}}function wp(e,t,n){if(n===0)return-1;let r=e+t;return r<0&&(r=n-1),r>=n&&(r=0),r}var Tp=(e,t)=>{let n=e.__vccOpts||e;for(let[e,r]of t)n[e]=r;return n},Ep={class:`header-wrapper fixed-header`},Dp=[`aria-expanded`],Op={style:{width:`100%`,height:`100%`,display:`block`,fill:`currentcolor`}},kp={xmlns:`http://www.w3.org/2000/svg`,height:`24`,viewBox:`0 0 24 24`,width:`24`,focusable:`false`,"aria-hidden":`true`,style:{"pointer-events":`none`,display:`inherit`,width:`100%`,height:`100%`}},Ap=[`onKeydown`],jp={type:`submit`,class:`search-button`,"aria-label":`検索`},Mp=[`src`],Np={key:1,class:`suggestions-list`,role:`listbox`},Pp=[`onMousedown`,`aria-selected`],Fp=Tp({__name:`HeaderSearch`,props:{sidebarOpen:{type:Boolean,default:!0}},emits:[`search`,`toggle-dark-mode`,`toggle-sidebar`,`open-settings`],setup(e,{emit:t}){let n=t,r=V(``),i=V([]),a=V(-1),o=null,s=null,c=()=>{clearTimeout(s),s=null,o&&o.abort(),o=null},l=V(null),u=V(`device`),d=V(!1),f=null,p=()=>{try{d.value=document&&document.documentElement&&document.documentElement.classList?document.documentElement.classList.contains(`dark-mode`):!1}catch{d.value=!1}},m=e,h=e=>{l.value&&!l.value.contains(e.target)&&closeSearchSuggestions()};
+function fp(e,t={}){let n=typeof e==`string`?{q:e}:e||{},r=typeof e==`object`&&e?{...Xf(e),...Xf(t)}:Xf(t),i=n.q??n.query,a=typeof i==`string`?i.trim():``,o=typeof n.token==`string`?n.token.trim():``;if(!a&&!o)throw Kf(`q or token is required`);if(n.catalog&&a&&!o&&!n.raw)return kazuCatalogSearch(a,r);return dp(`/api/search`,{...r,query:{q:a||void 0,token:o||void 0,raw:Yf(n.raw)}})}function pp(e,t={}){let n=qf(e,`keyword`);return up(`/api/suggest/`,{...Xf(t),query:{keyword:n}})}function mp(e,t={}){let n=t.depth;if(n!==void 0&&(!Number.isInteger(Number(n))||Number(n)<0))throw Kf(`depth must be a non-negative integer`);let r=qf(e,`id`),i=r,a=t.token,o=n;return n!==void 0&&(i=t.token?`${r}====token==i==${t.token}==p==depth==i==${n}`:`${r}====depth==i==${n}`,a=void 0,o=void 0),dp(`/api/video/${Jf(i,`id`)}`,{...Xf(t),query:{token:a,depth:o,raw:Yf(t.raw)}},r)}function hp(e,t={}){let n=qf(e,`videoId`);if(t.sort!==void 0&&t.sort!==`top`&&t.sort!==`new`)throw Kf(`sort must be 'top' or 'new'`);return up(`/api/comments`,{...Xf(t),query:{videoId:n,sort:t.sort,continuation:t.continuation,raw:Yf(t.raw)}})}function gp(e,t,n={}){return up(`/api/comment/replies`,{...Xf(n),query:{videoId:qf(e,`videoId`),continuation:qf(t,`continuation`),raw:Yf(n.raw)}})}function _p(e,t={}){return dp(`/api/channel/${Jf(e,`id`)}`,{...Xf(t),query:{raw:Yf(t.raw)}})}function vp(e,t={}){return dp(`/api/playlist/${Jf(e,`id`)}`,{...Xf(t),query:{token:t.token,v:t.v,raw:Yf(t.raw)}})}function yp(e,t){return t?t.aborted?Promise.reject(ep(t)):new Promise((n,r)=>{let i=()=>{t.removeEventListener(`abort`,i),r(ep(t))};t.addEventListener(`abort`,i,{once:!0}),e.then(e=>{t.removeEventListener(`abort`,i),n(e)},e=>{t.removeEventListener(`abort`,i),r(e)})}):e}function bp(e,t={}){let n=qf(e,`videoId`);if(!/^[A-Za-z0-9_-]{11}$/.test(n))throw Kf(`videoId must be an 11-character YouTube video ID`);if(t.signal?.aborted)return Promise.reject(ep(t.signal));let r=t.origin===void 0?``:qf(t.origin,`origin`),i=`${n}\u0000${r}`,a=Date.now();Wf(a);let o=Bf.get(i);if(!t.forceRefresh&&o&&a-o.createdAt<3e5)return yp(Promise.resolve(o.data),t.signal);o&&Bf.delete(i);let s=Vf.get(i);if(!s){let e=new AbortController;s=up(`/api/stream/${Jf(n,`videoId`)}`,{...Xf({...t,signal:e.signal}),query:{origin:r||void 0}}).then(e=>(Bf.set(i,{createdAt:Date.now(),data:e}),e)).finally(()=>{Vf.get(i)===s&&Vf.delete(i)}),s.cancel=()=>e.abort(),Vf.set(i,s)}return yp(s,t.signal)}function xp(e,t={}){let n=qf(e,`videoId`);if(!/^[A-Za-z0-9_-]{11}$/.test(n))throw Kf(`videoId must be an 11-character YouTube video ID`);return up(`/api/stream/youtubeeducation/${Jf(n,`videoId`)}`,{...Xf(t),query:{origin:`siatube`},cache:`no-store`})}function Sp(e={}){return up(`/api/stream/status`,{...Xf(e),cache:`no-store`})}async function Cp(e,t){if(!e)return[];try{let n=await pp(e,{signal:t});return Array.isArray(n)?n.filter(e=>typeof e==`string`):[]}catch(e){return e.name!==`AbortError`&&console.error(`fetchSearchSuggestions error`,e),[]}}function wp(e,t,n){if(n===0)return-1;let r=e+t;return r<0&&(r=n-1),r>=n&&(r=0),r}var Tp=(e,t)=>{let n=e.__vccOpts||e;for(let[e,r]of t)n[e]=r;return n},Ep={class:`header-wrapper fixed-header`},Dp=[`aria-expanded`],Op={style:{width:`100%`,height:`100%`,display:`block`,fill:`currentcolor`}},kp={xmlns:`http://www.w3.org/2000/svg`,height:`24`,viewBox:`0 0 24 24`,width:`24`,focusable:`false`,"aria-hidden":`true`,style:{"pointer-events":`none`,display:`inherit`,width:`100%`,height:`100%`}},Ap=[`onKeydown`],jp={type:`submit`,class:`search-button`,"aria-label":`検索`},Mp=[`src`],Np={key:1,class:`suggestions-list`,role:`listbox`},Pp=[`onMousedown`,`aria-selected`],Fp=Tp({__name:`HeaderSearch`,props:{sidebarOpen:{type:Boolean,default:!0}},emits:[`search`,`toggle-dark-mode`,`toggle-sidebar`,`open-settings`],setup(e,{emit:t}){let n=t,r=V(``),i=V([]),a=V(-1),o=null,s=null,c=()=>{clearTimeout(s),s=null,o&&o.abort(),o=null},l=V(null),u=V(`device`),d=V(!1),f=null,p=()=>{try{d.value=document&&document.documentElement&&document.documentElement.classList?document.documentElement.classList.contains(`dark-mode`):!1}catch{d.value=!1}},m=e,h=e=>{l.value&&!l.value.contains(e.target)&&closeSearchSuggestions()};
 const SEARCH_HISTORY_KEY = "kazu-search-history-v1";
 const SEARCH_HISTORY_LIMIT = 20;
 const searchHistory = V(loadSearchHistory());
@@ -2608,13 +2801,8 @@ var Tx={class:`video-wrapper`},Ex=Tp({__name:`StreamPlayer`,props:{videoId:{type
         const data=cached?JSON.parse(hit.json):await searchSiaTube({ query: token ? "" : q, token, catalog:true },{signal:controller.signal});
         if (sequence !== this.searchSequence) return;
 
-        const clips=rankShorts(data), ids=new Set(clips.map(c=>c.id));
-        const incoming=normalizeSearchItems(data?.items).map(row=>({...row,shortClip:ids.has(row.id)}));
-        const present=new Set(incoming.filter(row=>row.type==="video").map(row=>row.id));
-        for(const clip of clips)if(!present.has(clip.id)){
-          const [row]=normalizeSearchItems([{type:"video",videoId:clip.id,title:clip.title,channelName:clip.channel}]);
-          if(row)incoming.push({...row,shortClip:true,shortExtra:true});
-        }
+        const ids=new Set(data.items.filter(row=>row.isShort).map(row=>row.videoId));
+        const incoming=normalizeSearchItems(data.items).map(row=>({...row,shortClip:ids.has(row.id)}));
         if (append) {
           const seen = new Set(
             this.videos.map((item) => `${item.type}:${item.id}:${item.playlistId || ""}`)
